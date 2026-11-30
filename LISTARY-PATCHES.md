@@ -26,6 +26,16 @@ Slint 1.18 的 winit 后端、`accesskit_winit`、`glutin-winit` 都依赖 winit
 
 同一文件末尾的单元测试经虚表调 `QueryInterface`，跟第三方模块的调法一样：两种接口取到同一个指针、引用计数加减平衡、别的接口被拒且输出置空、空指针返回 `E_POINTER`。没有这处补丁，第一次调用就让测试进程中止。
 
+### 一条唤醒消息跑完通道里所有用户事件（user-event-drain）
+
+[src/platform_impl/windows/event_loop.rs](src/platform_impl/windows/event_loop.rs) 里 `run_on_demand` 和 `pump_events` 交给事件循环的那个回调，原来每收到一条用户事件的唤醒消息（`USER_EVENT_MSG_ID`），只从通道里取一个事件，取不到就 panic。现在收到一条就把此刻通道里的事件全取出来按顺序跑完；通道是空的就什么也不做。取法在 `take_pending_user_events`。带 `LISTARY PATCH` 注释。
+
+为什么要改：`EventLoopProxy::send_event` 先把事件放进通道，再 `PostMessageW` 一条唤醒消息，不看 `PostMessageW` 成没成功。Windows 每个线程的投递队列有上限（默认 1 万条）。界面线程忙着的时候，一个后台线程投得多就会投满，之后的 `PostMessageW` 以 `ERROR_NOT_ENOUGH_QUOTA` 失败，事件却已经在通道里了。上游一条消息只取一个事件，于是之后每条唤醒消息跑的都是通道里最老的那个，新投的事件永远轮不到。Listary 展开 3 万个文件的文件夹时，图标线程一个图标投一次，就是这样：卡死时两个图标线程的最后错误码都是 1816，之后中键、托盘、热键的请求全压在通道末尾，菜单再也打不开。
+
+改了以后，丢了的唤醒消息只是让它的事件等到下一条消息。跑这一批的过程中新投的事件有自己的唤醒消息，留到那时再跑，所以一个不停投事件的回调不会让这一批永远跑不完。前面的消息已经把事件取走了，后面那条消息看到的就是空通道，这不再是错误。
+
+同一文件末尾的单元测试 `user_event_drain_tests` 往通道里直接放两个事件（相当于唤醒消息投失败），再正常投一个，泵一轮后三个都按顺序到；再补投一条空的唤醒消息，不 panic、什么也不跑。没有这处补丁，第一个断言只收到 `[1]`。
+
 ### dpi 从 crates.io 取（dpi-from-registry）
 
 [Cargo.toml](Cargo.toml) 里 `dpi` 依赖去掉了 `path = "dpi"`，只留版本要求 `0.1.1`，带 `LISTARY PATCH` 注释。crates.io 发布包的清单本来就没有这个路径，所以这样解析出的依赖和用 crates.io 的 winit 0.30.13 时相同（现在是 dpi 0.1.2）。
@@ -34,7 +44,7 @@ Slint 1.18 的 winit 后端、`accesskit_winit`、`glutin-winit` 都依赖 winit
 
 ## 升级或撤除时核对
 
-1. 上游 0.30 线发了带 #4563 和拖放修复的版本，或 Slint 换到已带这两处修复的 winit（0.31 起）时，Listary 改回 registry 版本，删掉 `[patch.crates-io]` 里的 winit 一行。还要保留时，从新版本的标签拉新分支，把本分支的补丁提交搬过去。
-2. 新版本里找 `TASKBAR_CREATED` 的分支，确认调 `set_skip_taskbar` 时不再持有 `window_state_lock()`；找拖放目标的 `QueryInterface`，确认不再是 `unimplemented!()`。
+1. 上游 0.30 线发了带 #4563 和拖放修复的版本，或 Slint 换到已带这两处修复的 winit（0.31 起）时，先按第 2 条核对用户事件那一处（上游没有对应的修复记录，要看新版本投递和取事件的代码），三处都不用再补时，Listary 改回 registry 版本，删掉 `[patch.crates-io]` 里的 winit 一行。还要保留时，从新版本的标签拉新分支，把本分支的补丁提交搬过去。
+2. 新版本里找 `TASKBAR_CREATED` 的分支，确认调 `set_skip_taskbar` 时不再持有 `window_state_lock()`；找拖放目标的 `QueryInterface`，确认不再是 `unimplemented!()`；找 `EventLoopProxy::send_event`，看投递失败时事件会不会留在通道里。
 3. 在 `app/` 执行 `cargo tree -p listary --edges normal,build --locked -i winit` 和 `-i dpi`，确认 winit 和 dpi 各只有一份，winit 来源是本分支、dpi 来自 crates.io。`app/crates/listary-ui/tests/slint_discipline.rs` 也按锁文件检查 winit 的来源。
-4. 拖放补丁在 Windows 上跑 `cargo test --lib drop_handler` 验证。任务栏补丁只改函数体，丢失后不会有编译错误。行为验证在虚拟机上做：开着欢迎窗口和文件搜索窗口，主屏缩放 100% 和 150% 来回改多次，再重启一次 Explorer，Listary 不应卡死。
+4. 拖放补丁在 Windows 上跑 `cargo test --lib drop_handler` 验证，用户事件补丁跑 `cargo test --lib user_event_drain`。新版本里找 `user event signaled but not received`，还在就说明一条消息仍只取一个事件。任务栏补丁只改函数体，丢失后不会有编译错误。行为验证在虚拟机上做：开着欢迎窗口和文件搜索窗口，主屏缩放 100% 和 150% 来回改多次，再重启一次 Explorer，Listary 不应卡死。
