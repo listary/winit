@@ -180,6 +180,22 @@ pub struct ActiveEventLoop {
     pub(crate) runner_shared: EventLoopRunnerShared<UserEventPlaceholder>,
 }
 
+// LISTARY PATCH (user-event-drain): `EventLoopProxy::send_event` puts the event in the channel
+// and then posts one wake-up message, without checking that the post succeeded. Windows caps a
+// thread's posted-message queue (10,000 by default); while the UI thread is busy, a worker that
+// posts many events fills it, the posts fail with ERROR_NOT_ENOUGH_QUOTA, and their events stay
+// in the channel. Upstream takes exactly one event per wake-up message, so every later message
+// then runs the oldest stranded event instead of its own, and the newest events never run.
+//
+// Taking everything that is in the channel when a wake-up message arrives means a lost message
+// only delays its event until the next one. Events sent while these run have their own wake-up
+// messages and wait for them, so a callback that keeps sending events cannot keep this loop going
+// forever. A wake-up message whose event an earlier one already took finds nothing, which is why
+// an empty channel is no longer an error here.
+fn take_pending_user_events<T>(receiver: &Receiver<T>) -> Vec<T> {
+    receiver.try_iter().collect()
+}
+
 impl<T: 'static> EventLoop<T> {
     pub(crate) fn new(
         attributes: &mut PlatformSpecificEventLoopAttributes,
@@ -253,15 +269,16 @@ impl<T: 'static> EventLoop<T> {
                     // when we received the placeholder event here, the
                     // real UserEvent(T) should already be put in the
                     // mpsc channel and ready to be pulled
-                    let event = match event.map_nonuser_event() {
-                        Ok(non_user_event) => non_user_event,
-                        Err(_user_event_placeholder) => Event::UserEvent(
-                            user_event_receiver
-                                .try_recv()
-                                .expect("user event signaled but not received"),
-                        ),
-                    };
-                    event_handler(event, event_loop_windows_ref)
+                    match event.map_nonuser_event() {
+                        Ok(non_user_event) => event_handler(non_user_event, event_loop_windows_ref),
+                        // LISTARY PATCH (user-event-drain): one wake-up message runs every
+                        // user event waiting in the channel; see `take_pending_user_events`.
+                        Err(_user_event_placeholder) => {
+                            for user_event in take_pending_user_events(user_event_receiver) {
+                                event_handler(Event::UserEvent(user_event), event_loop_windows_ref)
+                            }
+                        },
+                    }
                 });
             }
         }
@@ -314,15 +331,16 @@ impl<T: 'static> EventLoop<T> {
             // event handler.
             unsafe {
                 runner.set_event_handler(move |event| {
-                    let event = match event.map_nonuser_event() {
-                        Ok(non_user_event) => non_user_event,
-                        Err(_user_event_placeholder) => Event::UserEvent(
-                            user_event_receiver
-                                .recv()
-                                .expect("user event signaled but not received"),
-                        ),
-                    };
-                    event_handler(event, event_loop_windows_ref)
+                    match event.map_nonuser_event() {
+                        Ok(non_user_event) => event_handler(non_user_event, event_loop_windows_ref),
+                        // LISTARY PATCH (user-event-drain): one wake-up message runs every
+                        // user event waiting in the channel; see `take_pending_user_events`.
+                        Err(_user_event_placeholder) => {
+                            for user_event in take_pending_user_events(user_event_receiver) {
+                                event_handler(Event::UserEvent(user_event), event_loop_windows_ref)
+                            }
+                        },
+                    }
                 });
                 runner.wakeup();
             }
@@ -2675,5 +2693,56 @@ fn get_pointer_move_kind(
         PointerMoveKind::Leave
     } else {
         PointerMoveKind::None
+    }
+}
+
+// LISTARY PATCH (user-event-drain): the loop runs every event a lost wake-up message left behind.
+#[cfg(test)]
+mod user_event_drain_tests {
+    use std::time::Duration;
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    use super::{EventLoop, PlatformSpecificEventLoopAttributes, USER_EVENT_MSG_ID};
+    use crate::event::Event;
+
+    fn pump_user_events(event_loop: &mut EventLoop<u32>, received: &mut Vec<u32>) {
+        for _ in 0..20 {
+            event_loop.pump_events(Some(Duration::ZERO), |event, _| {
+                if let Event::UserEvent(value) = event {
+                    received.push(value);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn events_whose_wake_up_message_was_lost_run_with_the_next_one() {
+        let mut attributes = PlatformSpecificEventLoopAttributes {
+            any_thread: true,
+            dpi_aware: false,
+            msg_hook: None,
+        };
+        let mut event_loop = EventLoop::<u32>::new(&mut attributes).expect("an event loop");
+
+        // Two events whose wake-up message failed (the queue was full): in the channel, no
+        // message. Then one sent normally, which posts its message.
+        event_loop.user_event_sender.send(1).unwrap();
+        event_loop.user_event_sender.send(2).unwrap();
+        event_loop.create_proxy().send_event(3).unwrap();
+
+        let mut received = Vec::new();
+        pump_user_events(&mut event_loop, &mut received);
+        assert_eq!(received, [1, 2, 3], "one wake-up message runs everything waiting, in order");
+
+        // A wake-up message whose event an earlier message already ran finds an empty channel.
+        let target = event_loop.window_target.p.thread_msg_target;
+        assert_ne!(unsafe { PostMessageW(target, USER_EVENT_MSG_ID.get(), 0, 0) }, 0);
+        pump_user_events(&mut event_loop, &mut received);
+        assert_eq!(
+            received,
+            [1, 2, 3],
+            "an extra wake-up message neither panics nor runs anything"
+        );
     }
 }
