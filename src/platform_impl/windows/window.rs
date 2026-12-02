@@ -1329,6 +1329,7 @@ unsafe fn init(
     // so the diffing later can work.
     window_flags.set(WindowFlags::CLOSABLE, true);
     window_flags.set(WindowFlags::CLIP_CHILDREN, attributes.platform_specific.clip_children);
+    window_flags.set(WindowFlags::TOOL_WINDOW, attributes.platform_specific.tool_window);
 
     let mut fallback_parent = || match attributes.platform_specific.owner {
         Some(parent) => {
