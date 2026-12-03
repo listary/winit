@@ -50,9 +50,17 @@ Slint 1.18 的 winit 后端、`accesskit_winit`、`glutin-winit` 都依赖 winit
 
 上游 master 的 `synthesize_kbd_state` 也是这样补报（2026-11 查过），没有修。
 
+### 建窗选项：无标题栏的工具窗（tool-window）
+
+[src/platform/windows.rs](src/platform/windows.rs) 的 `WindowAttributesExtWindows` 加了 `with_tool_window(bool)`，默认关。打开时 [src/platform_impl/windows/window.rs](src/platform_impl/windows/window.rs) 建窗把新标志 `WindowFlags::TOOL_WINDOW` 置上，[src/platform_impl/windows/window_state.rs](src/platform_impl/windows/window_state.rs) 的 `to_window_styles` 见到它就去掉 `WS_CAPTION`、加上 `WS_EX_TOOLWINDOW`、去掉 `WS_EX_APPWINDOW`。带 `LISTARY PATCH` 注释。
+
+为什么要改：winit 给每扇顶层窗都留 `WS_CAPTION`（没有边框的窗也留，为了贴边吸附），而且每次显示、隐藏、改置顶都按自己记的标志整份重写样式，应用在建窗后补的 `WS_EX_TOOLWINDOW` 撑不到下一次重写。komorebi 这类平铺窗口管理器按「有标题栏、不是工具窗」认定要管的窗口，于是 Listary 的启动器被当成普通窗口：在第二个工作区叫不出来（被藏到别的工作区），第一次叫出时还被铺成半屏；预览弹窗也会被留一块平铺格。7.0 的启动器本来就是无标题栏的工具窗。样式由 `to_window_styles` 一处算出，建窗和之后每次重写都走它，在这里加，winit 记的和窗口真实的样式始终是同一份。不开这个选项的窗口一位不变。
+
+同一文件末尾的单元测试 `tool_window_tests` 核对：打开时可见、隐藏、置顶三种标志组合下都没有 `WS_CAPTION`、有 `WS_EX_TOOLWINDOW`、没有 `WS_EX_APPWINDOW`；不开时样式照旧。没有这处补丁，第一个测试编译不过（没有 `TOOL_WINDOW`）。
+
 ## 升级或撤除时核对
 
-1. 上游 0.30 线发了带 #4563 和拖放修复的版本，或 Slint 换到已带这两处修复的 winit（0.31 起）时，先按第 2 条核对 AltGr 和用户事件那两处（上游没有对应的修复记录，要看新版本的代码），都不用再补时，Listary 改回 registry 版本，删掉 `[patch.crates-io]` 里的 winit 一行。还要保留时，从新版本的标签拉新分支，把本分支的补丁提交搬过去。
-2. 新版本里找 `TASKBAR_CREATED` 的分支，确认调 `set_skip_taskbar` 时不再持有 `window_state_lock()`；找拖放目标的 `QueryInterface`，确认不再是 `unimplemented!()`；找拿焦点时补报按键的地方（现在是 `synthesize_kbd_state`），确认右 Alt 按着时不补报 AltGr 的假左 Ctrl，没有就把这处补丁搬过去；找 `EventLoopProxy::send_event`，看投递失败时事件会不会留在通道里。
+1. 上游 0.30 线发了带 #4563 和拖放修复的版本，或 Slint 换到已带这两处修复的 winit（0.31 起）时，先按第 2 条核对 AltGr、用户事件、工具窗那三处（上游没有对应的修复记录，要看新版本的代码），都不用再补时，Listary 改回 registry 版本，删掉 `[patch.crates-io]` 里的 winit 一行。还要保留时，从新版本的标签拉新分支，把本分支的补丁提交搬过去。
+2. 新版本里找 `TASKBAR_CREATED` 的分支，确认调 `set_skip_taskbar` 时不再持有 `window_state_lock()`；找拖放目标的 `QueryInterface`，确认不再是 `unimplemented!()`；找拿焦点时补报按键的地方（现在是 `synthesize_kbd_state`），确认右 Alt 按着时不补报 AltGr 的假左 Ctrl，没有就把这处补丁搬过去；找 `EventLoopProxy::send_event`，看投递失败时事件会不会留在通道里；看新版本有没有能让窗口建出来就是无标题栏工具窗、而且每次重写样式都保留的选项，没有就把工具窗这处补丁搬过去（Listary 的启动器和预览弹窗用它，见 `app/crates/listary-ui/src/backend.rs` 的 `window_birth_rider`）。
 3. 在 `app/` 执行 `cargo tree -p listary --edges normal,build --locked -i winit` 和 `-i dpi`，确认 winit 和 dpi 各只有一份，winit 来源是本分支、dpi 来自 crates.io。`app/crates/listary-ui/tests/slint_discipline.rs` 也按锁文件检查 winit 的来源。
-4. 拖放补丁在 Windows 上跑 `cargo test --lib drop_handler` 验证，AltGr 补丁跑 `cargo test --lib keyboard`（只测判断函数），用户事件补丁跑 `cargo test --lib user_event_drain`；新版本里找 `user event signaled but not received`，还在就说明一条消息仍只取一个事件。AltGr 的行为验证在虚拟机上做：加德语布局，把 Listary 热键设成 Ctrl+Alt+Ö，用 AltGr+Ö 叫出启动器后打 abc 要能进字。任务栏补丁只改函数体，丢失后不会有编译错误。行为验证在虚拟机上做：开着欢迎窗口和文件搜索窗口，主屏缩放 100% 和 150% 来回改多次，再重启一次 Explorer，Listary 不应卡死。
+4. 拖放补丁在 Windows 上跑 `cargo test --lib drop_handler` 验证，AltGr 补丁跑 `cargo test --lib keyboard`（只测判断函数），用户事件补丁跑 `cargo test --lib user_event_drain`，工具窗补丁跑 `cargo test --lib tool_window`；新版本里找 `user event signaled but not received`，还在就说明一条消息仍只取一个事件。AltGr 的行为验证在虚拟机上做：加德语布局，把 Listary 热键设成 Ctrl+Alt+Ö，用 AltGr+Ö 叫出启动器后打 abc 要能进字。工具窗的行为验证在虚拟机上做：装 komorebi 默认配置、不加忽略规则，在第 1、2 个工作区各叫出启动器几次，要每次都在、第一次不被铺成半屏，预览弹窗也不被平铺。任务栏补丁只改函数体，丢失后不会有编译错误。行为验证在虚拟机上做：开着欢迎窗口和文件搜索窗口，主屏缩放 100% 和 150% 来回改多次，再重启一次 Explorer，Listary 不应卡死。
