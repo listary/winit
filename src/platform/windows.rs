@@ -499,11 +499,13 @@ pub trait WindowAttributesExtWindows {
     /// Whether show or hide the window icon in the taskbar.
     fn with_skip_taskbar(self, skip: bool) -> Self;
 
-    /// LISTARY PATCH (tool-window): make the window a tool window without a title bar, from
-    /// creation on: no `WS_CAPTION`, `WS_EX_TOOLWINDOW` set and `WS_EX_APPWINDOW` cleared. The
-    /// styles are computed with every later rewrite too (showing, hiding, always on top), so
-    /// they are never lost. Window managers that tile windows (komorebi and the like) leave
-    /// such a window alone, and it has no taskbar button and no Alt-Tab entry.
+    /// LISTARY PATCH (tool-window): make the window a tool window without a title bar or sizing
+    /// frame, from creation on: `WS_CAPTION`, `WS_SIZEBOX` (`WS_THICKFRAME`) and `WS_MAXIMIZEBOX`
+    /// cleared, `WS_EX_TOOLWINDOW` set and `WS_EX_APPWINDOW` cleared. The styles are computed with
+    /// every later rewrite too (showing, hiding, always on top), so they are never lost. Window
+    /// managers that tile windows (komorebi and the like) leave such a window alone, it has no
+    /// taskbar button and no Alt-Tab entry, and Windows does not paint a thick non-client border
+    /// on `WM_NCACTIVATE`.
     ///
     /// The default is `false`.
     fn with_tool_window(self, tool_window: bool) -> Self;

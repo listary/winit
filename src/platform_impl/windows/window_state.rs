@@ -17,8 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
-    WS_MAXIMIZEBOX, WS_MINIMIZE,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
+    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
 /// Contains information about states and the window that the callback is going to use.
@@ -125,8 +125,8 @@ bitflags! {
 
         const CLIP_CHILDREN = 1 << 22;
 
-        // LISTARY PATCH (tool-window): a tool window without a title bar, from creation on
-        // (`WindowAttributesExtWindows::with_tool_window`).
+        // LISTARY PATCH (tool-window): a tool window without a title bar or sizing frame,
+        // from creation on (`WindowAttributesExtWindows::with_tool_window`).
         const TOOL_WINDOW = 1 << 23;
 
         const EXCLUSIVE_FULLSCREEN_OR_MASK = WindowFlags::ALWAYS_ON_TOP.bits();
@@ -315,9 +315,11 @@ impl WindowFlags {
             style &= !WS_OVERLAPPEDWINDOW;
         }
         // LISTARY PATCH (tool-window): every style rewrite goes through here, so the window
-        // stays a tool window without a title bar after each show, hide or level change.
+        // stays a tool window without a title bar or sizing frame after each show, hide or
+        // level change. Leaving WS_SIZEBOX (WS_THICKFRAME) without WS_CAPTION causes user32
+        // to paint a thick border directly onto the window surface on WM_NCACTIVATE.
         if self.contains(WindowFlags::TOOL_WINDOW) {
-            style &= !WS_CAPTION;
+            style &= !(WS_CAPTION | WS_SIZEBOX | WS_MAXIMIZEBOX);
             style_ex = (style_ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
         }
 
@@ -559,13 +561,26 @@ impl CursorFlags {
 #[cfg(test)]
 mod tool_window_tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WS_THICKFRAME;
 
     #[test]
-    fn a_tool_window_has_no_caption_and_no_taskbar_style_through_every_rewrite() {
-        let base = WindowFlags::VISIBLE | WindowFlags::ON_TASKBAR | WindowFlags::CLOSABLE;
-        for flags in [base, base | WindowFlags::ALWAYS_ON_TOP, base & !WindowFlags::VISIBLE] {
+    fn a_tool_window_has_no_caption_thickframe_or_taskbar_style_through_every_rewrite() {
+        let base = WindowFlags::VISIBLE
+            | WindowFlags::ON_TASKBAR
+            | WindowFlags::CLOSABLE
+            | WindowFlags::RESIZABLE
+            | WindowFlags::MAXIMIZABLE;
+        for flags in [
+            base,
+            base | WindowFlags::ALWAYS_ON_TOP,
+            base | WindowFlags::POPUP,
+            base & !WindowFlags::VISIBLE,
+        ] {
             let (style, style_ex) = (flags | WindowFlags::TOOL_WINDOW).to_window_styles();
             assert_eq!(style & WS_CAPTION, 0, "{flags:?}");
+            assert_eq!(style & WS_SIZEBOX, 0, "{flags:?}");
+            assert_eq!(style & WS_THICKFRAME, 0, "{flags:?}");
+            assert_eq!(style & WS_MAXIMIZEBOX, 0, "{flags:?}");
             assert_ne!(style_ex & WS_EX_TOOLWINDOW, 0, "{flags:?}");
             assert_eq!(style_ex & WS_EX_APPWINDOW, 0, "{flags:?}");
         }
@@ -573,9 +588,16 @@ mod tool_window_tests {
 
     #[test]
     fn other_windows_keep_their_styles() {
-        let flags = WindowFlags::VISIBLE | WindowFlags::ON_TASKBAR | WindowFlags::CLOSABLE;
+        let flags = WindowFlags::VISIBLE
+            | WindowFlags::ON_TASKBAR
+            | WindowFlags::CLOSABLE
+            | WindowFlags::RESIZABLE
+            | WindowFlags::MAXIMIZABLE;
         let (style, style_ex) = flags.to_window_styles();
         assert_eq!(style & WS_CAPTION, WS_CAPTION);
+        assert_eq!(style & WS_SIZEBOX, WS_SIZEBOX);
+        assert_eq!(style & WS_THICKFRAME, WS_THICKFRAME);
+        assert_eq!(style & WS_MAXIMIZEBOX, WS_MAXIMIZEBOX);
         assert_eq!(style_ex & WS_EX_TOOLWINDOW, 0);
         assert_ne!(style_ex & WS_EX_APPWINDOW, 0);
     }
